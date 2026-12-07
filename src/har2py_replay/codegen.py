@@ -236,7 +236,7 @@ class ClientGenerator:
                 existing_val = tx.request_headers.get(header_name, "")
                 if existing_val.lower().startswith("bearer "):
                     lines.append(
-                        f"        headers[{_py_repr(header_name)}] = f'Bearer {{self.tokens[{_py_repr(tok_key)}]}}'"
+                        f"        headers[{_py_repr(header_name)}] = 'Bearer ' + self.tokens[{_py_repr(tok_key)}]"
                     )
                 else:
                     lines.append(
