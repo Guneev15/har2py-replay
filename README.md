@@ -1,43 +1,116 @@
 # har2py-replay
 
-Reverse-engineer Chrome DevTools `.har` (HTTP Archive 1.2) captures into **session/token dependency graphs**, **Mermaid API sequence reports**, and **honest Python replay clients**.
+> Reverse-engineer Chrome DevTools `.har` (HTTP Archive 1.2) captures into **session/token dependency graphs**, **Mermaid API sequence reports**, and **honest Python replay clients**.
 
-Designed specifically for multi-step, login-gated web portals (CSRF tokens, cookie chains, CAPTCHA challenges, OTP exchanges, `Origin`/`Referer` checks, multipart uploads, and irreversible e-filing actions).
+[![CI](https://github.com/Guneev15/har2py-replay/actions/workflows/ci.yml/badge.svg)](https://github.com/Guneev15/har2py-replay/actions/workflows/ci.yml)
+
+---
+
+## Problem Statement
+
+Most government, court, and enterprise portals expose no public API—only multi-step, login-gated web flows protected by:
+- Session cookies (`Set-Cookie`, `HttpOnly`, `SameSite`)
+- Hidden HTML CSRF/ViewState tokens (`<input type="hidden" name="_csrf_token">`)
+- CAPTCHA image challenges and OTP verification exchanges
+- Browser-origin enforcement (`Origin`, `Referer`, `User-Agent`)
+- Multipart PDF uploads and irreversible e-filing submissions
+
+Manually reading a 100-entry `.har` dump in DevTools and wiring every token producer/consumer by hand in Python is slow and error-prone. Worse, generated or AI-assisted integrations frequently **stub unverified responses** or **accidentally trigger mutating POST calls**.
+
+`har2py-replay` solves both problems: it reconstructs the exact token-lineage graph from real HAR traffic and emits clean, strictly honest Python clients.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    HAR["DevTools .har (HAR 1.2)"] --> Parser["parser.py\n(Noise filter + Cookie/Multipart decoder)"]
+    Parser --> Analyzer["analyzer.py\n(Token lineage graph + Safety classifier)"]
+    Analyzer --> Codegen["codegen.py\n(Client + Mermaid + Manifest)"]
+    Codegen --> Client["generated_client.py\n(PendingCaptureError 501 + @irreversible_action)"]
+    Codegen --> Report["sequence_report.md\n(Mermaid sequenceDiagram)"]
+```
+
+---
 
 ## Key Engineering Guarantees
 
-1. **Automated Dynamic Token Lineage**:
-   - Correlates `Set-Cookie` → `Cookie`, HTML `<input type="hidden">` / `<meta name="csrf*">` → form/header fields, and JSON response fields (`otp_challenge_id`, `bearer_token`, `draft_id`) → downstream `Authorization: Bearer` / JSON / query parameters.
+1. **Automated Dynamic Token Lineage (`analyzer.py`)**:
+   - Correlates `Set-Cookie` → `Cookie`, HTML `<input type="hidden">` / `<meta name="csrf*">` → form/header/multipart fields, and JSON response fields (`otp_challenge_id`, `bearer_token`, `draft_id`) → downstream `Authorization: Bearer`, JSON payloads, or query parameters.
 2. **Honesty in Code (`verified` vs. `pending_capture`)**:
-   - Endpoints without a confirmed `2xx` response shape in the HAR (or declared in `--pending-manifest`) are emitted as `pending_capture` and **strictly raise `PendingCaptureError` (HTTP `501`)** instead of guessing or returning fabricated stub payloads.
-3. **Irreversible Action Safety Guards**:
-   - Distinguishes `public_read`, `authenticated_read`, and `irreversible_mutation`. Mutating endpoints (uploads, appeal submissions) are wrapped with `@irreversible_action` and refuse execution unless `confirm_irreversible=True` is passed explicitly.
-4. **Secret-Redacting Logging**:
-   - `SecretRedactingFilter` scrubs `Cookie`, `Set-Cookie`, `Authorization: Bearer ...`, CSRF tokens, passwords, and OTPs before log emission.
+   - Any endpoint lacking a confirmed `2xx` response body in the HAR—or listed in `--pending-manifest`—is classified as `pending_capture` and **strictly raises `PendingCaptureError` (HTTP `501`)** instead of guessing or returning fabricated stub data.
+3. **Public vs. Authenticated vs. Irreversible Separation**:
+   - Classifies every transaction as `public_read`, `authenticated_read`, or `irreversible_mutation`.
+   - Mutating actions (e-filing uploads, appeal submissions) are decorated with `@irreversible_action` and refuse execution unless `confirm_irreversible=True` is explicitly passed.
+4. **Secret-Redacting Logging (`SecretRedactingFilter`)**:
+   - Automatically scrubs `Cookie`, `Set-Cookie`, `Authorization: Bearer ...`, CSRF tokens, passwords, and OTPs before logs are written.
 
-## Quickstart
+---
+
+## Repository Structure
+
+```text
+har2py-replay/
+├── .github/workflows/ci.yml        # Ruff lint + pytest across Python 3.10, 3.11, 3.12
+├── examples/demo.py                # Self-contained end-to-end HAR capture -> codegen -> replay demo
+├── src/har2py_replay/
+│   ├── models.py                   # Pydantic contracts (HarTransaction, TokenBinding, EndpointSpec)
+│   ├── parser.py                   # HAR 1.2 parser, static-asset filter, raw multipart parser
+│   ├── analyzer.py                 # Producer/consumer token graph & safety classifier
+│   ├── codegen.py                  # Python client + Mermaid sequenceDiagram generator
+│   ├── runtime.py                  # PortalSessionClient, PendingCaptureError (501), @irreversible_action
+│   └── cli.py                      # `har2py analyze` and `har2py generate` CLI
+└── tests/
+    ├── target_portal.py            # FastAPI login-gated tribunal portal (CSRF, CAPTCHA, OTP, multipart, e-filing)
+    ├── har_recorder.py             # Genuine HAR 1.2 recorder driving target_portal
+    ├── test_analyzer.py
+    ├── test_codegen_and_replay.py
+    └── test_cli.py
+```
+
+---
+
+## Quickstart & Live Demo
 
 ```bash
 pip install -e ".[dev]"
 
-# Inspect token bindings and endpoint safety classifications
+# Run the self-contained end-to-end demo (records HAR, generates client, replays against fresh portal)
+python examples/demo.py
+```
+
+### CLI Usage
+
+```bash
+# 1. Inspect token bindings, Origin/Referer checks, and endpoint classifications
 har2py analyze path/to/portal_capture.har
 
-# Generate replay client + Mermaid sequence diagram + JSON flow manifest
+# 2. Generate Python replay client, Mermaid sequence diagram, and JSON flow manifest
 har2py generate path/to/portal_capture.har -o ./generated_portal --pending-manifest pending.json
 ```
 
-## Architecture
+### Example Output (`examples/demo.py`)
 
-- [`src/har2py_replay/parser.py`](src/har2py_replay/parser.py) — HAR 1.2 parser, static asset noise filter, cookie/multipart body decoder.
-- [`src/har2py_replay/analyzer.py`](src/har2py_replay/analyzer.py) — Token producer/consumer lineage graph, `Origin`/`Referer`/WAF signal detector, and endpoint safety/verification classifier.
-- [`src/har2py_replay/codegen.py`](src/har2py_replay/codegen.py) — Emits `generated_client.py`, `sequence_report.md` (with Mermaid `sequenceDiagram`), and `flow_manifest.json`.
-- [`src/har2py_replay/runtime.py`](src/har2py_replay/runtime.py) — `PortalSessionClient`, `PendingCaptureError` (501), `IrreversibleActionError`, `@irreversible_action`, and `SecretRedactingFilter`.
-- [`tests/target_portal.py`](tests/target_portal.py) — Realistic FastAPI login-gated portal test target (CSRF, CAPTCHA, OTP, Bearer, multipart PDF upload, appeal submission) used for true offline end-to-end replay verification.
+```text
+Base URL: https://portal.test
+Filtered transactions: 8 / 9 raw
+Discovered dynamic token bindings: 13
+  step 1 (Set-Cookie:portal_sid) -> step 3 (Cookie:portal_sid)
+  step 1 (input[name='_csrf_token']) -> step 3 (form:_csrf_token)
+  step 3 (json:otp_challenge_id) -> step 4 (json:otp_challenge_id)
+  step 4 (json:bearer_token) -> step 6 (Header:Authorization)
+1) Public read: {'court': 'Mock High Court', ...}
+2) Pending capture (HTTP 501): Endpoint 'get_orders_unverified' [/api/cases/orders] is marked 'pending_capture'...
+3) Authenticated case lookup: {"cnr": "DLHC010099992026", "status": "Pending", ...}
+4) Irreversible guard blocked: Irreversible action 'post_api_efiling_submit_appeal_7' blocked.
+```
 
-## Running Tests
+---
+
+## Testing & Linting
 
 ```bash
-pytest -v
+pytest -v --cov=har2py_replay
 ruff check src tests
 ```
